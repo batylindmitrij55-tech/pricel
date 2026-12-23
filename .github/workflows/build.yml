@@ -1,0 +1,151 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: "8.7"}
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/aim/helper
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'aim.helper'
+            compileSdk 34
+            defaultConfig { applicationId 'aim.helper'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <application android:label="Прицел">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Overlay"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/aim/helper/Main.java <<'EOF'
+          package aim.helper;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.provider.Settings;
+          public class Main extends Activity {
+            @Override protected void onResume() {
+              super.onResume();
+              if (!Settings.canDrawOverlays(this)) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+              } else {
+                startForegroundService(new Intent(this, Overlay.class));
+                finish();
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/java/aim/helper/Overlay.java <<'EOF'
+          package aim.helper;
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.Button;
+
+          public class Overlay extends Service {
+            WindowManager wm; View line; Button button; WindowManager.LayoutParams lp; boolean aiming = true;
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            WindowManager.LayoutParams params(int w, int h, int flags) {
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT);
+              p.gravity = Gravity.TOP | Gravity.LEFT;
+              if (Build.VERSION.SDK_INT >= 28) p.layoutInDisplayCutoutMode = 1;
+              return p;
+            }
+
+            @Override public void onCreate() {
+              super.onCreate();
+              NotificationChannel ch = new NotificationChannel("a", "Прицел", NotificationManager.IMPORTANCE_LOW);
+              getSystemService(NotificationManager.class).createNotificationChannel(ch);
+              startForeground(1, new Notification.Builder(this, "a").setContentTitle("Прицел включён")
+                  .setSmallIcon(android.R.drawable.ic_menu_compass).build());
+              wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              Point size = new Point();
+              wm.getDefaultDisplay().getRealSize(size);
+              line = new Aim(this);
+              int base = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+              lp = params(size.x, size.y, base);
+              lp.alpha = 0.7f;
+              wm.addView(line, lp);
+
+              button = new Button(this);
+              button.setText("Играть");
+              button.setOnClickListener(v -> {
+                aiming = !aiming;
+                lp.flags = aiming ? base : base | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                wm.updateViewLayout(line, lp);
+                button.setText(aiming ? "Играть" : "Целиться");
+              });
+              button.setOnLongClickListener(v -> { stopSelf(); return true; });
+              WindowManager.LayoutParams bp = params(-2, -2, base);
+              bp.x = size.x / 3; bp.y = size.y / 14;
+              wm.addView(button, bp);
+            }
+
+            @Override public void onDestroy() { wm.removeView(line); wm.removeView(button); super.onDestroy(); }
+
+            static class Aim extends View {
+              final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              float sx = -1, tx, ty;
+              boolean moving;
+              Aim(Context c) { super(c); }
+
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                float floor = getHeight() * 1876f / 2460f;
+                if (e.getAction() == MotionEvent.ACTION_DOWN) moving = e.getY() > floor - 60;
+                if (moving) sx = e.getX(); else { tx = e.getX(); ty = e.getY(); }
+                invalidate();
+                return true;
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                float w = getWidth(), top = getHeight() * 490f / 2460f, floor = getHeight() * 1876f / 2460f;
+                float r = w * 0.017f;
+                if (sx < 0) { sx = w / 2; tx = w / 3; ty = getHeight() / 2f; }
+                p.setColor(Color.YELLOW);
+                c.drawCircle(sx, floor, r * 1.5f, p);
+                float x = sx, y = floor, dx = tx - sx, dy = ty - floor;
+                float len = (float) Math.hypot(dx, dy);
+                if (len < 1 || dy > -10) return;
+                dx /= len; dy /= len;
+                p.setColor(Color.CYAN);
+                for (int i = 0; i < 1500; i++) {
+                  x += dx * 6; y += dy * 6;
+                  if (x < r || x > w - r) dx = -dx;
+                  if (y < top + r) dy = -dy;
+                  if (y > floor) break;
+                  if (i % 5 == 0) c.drawCircle(x, y, 6, p);
+                }
+              }
+            }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: pricel-apk, path: app/build/outputs/apk/debug/app-debug.apk}
