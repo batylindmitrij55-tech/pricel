@@ -21,7 +21,7 @@ jobs:
           android {
             namespace 'aim.helper'
             compileSdk 34
-            defaultConfig { applicationId 'aim.helper'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+            defaultConfig { applicationId 'aim.helper'; minSdk 29; targetSdk 33; versionCode 2; versionName '1.0' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -35,7 +35,7 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
-              <service android:name=".Overlay"/>
+              <service android:name=".Overlay" android:foregroundServiceType="mediaProjection"/>
             </application>
           </manifest>
           EOF
@@ -43,17 +43,25 @@ jobs:
           package aim.helper;
           import android.app.Activity;
           import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
           import android.net.Uri;
+          import android.os.Bundle;
           import android.provider.Settings;
           public class Main extends Activity {
+            boolean asked;
+            @Override protected void onCreate(Bundle b) { super.onCreate(b); }
             @Override protected void onResume() {
               super.onResume();
               if (!Settings.canDrawOverlays(this)) {
                 startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
-              } else {
-                startForegroundService(new Intent(this, Overlay.class));
-                finish();
+              } else if (!asked) {
+                asked = true;
+                startActivityForResult(((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE)).createScreenCaptureIntent(), 1);
               }
+            }
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (res == RESULT_OK) startForegroundService(new Intent(this, Overlay.class).putExtra("res", res).putExtra("data", data));
+              finish();
             }
           }
           EOF
@@ -62,24 +70,30 @@ jobs:
           import android.app.*;
           import android.content.*;
           import android.graphics.*;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.*;
+          import android.media.projection.*;
           import android.os.*;
           import android.view.*;
-          import android.widget.Button;
+          import android.widget.*;
+          import java.nio.ByteBuffer;
+          import java.util.ArrayList;
 
           public class Overlay extends Service {
-            WindowManager wm; View line; Button button; WindowManager.LayoutParams lp; boolean aiming = true;
+            WindowManager wm; Aim line; Button button; MediaProjection projection; VirtualDisplay display; ImageReader reader; Image last;
+            int w, h;
             @Override public IBinder onBind(Intent i) { return null; }
 
-            WindowManager.LayoutParams params(int w, int h, int flags) {
-              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+            WindowManager.LayoutParams params(int pw, int ph, int flags) {
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(pw, ph,
                   WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT);
               p.gravity = Gravity.TOP | Gravity.LEFT;
-              if (Build.VERSION.SDK_INT >= 28) p.layoutInDisplayCutoutMode = 1;
+              p.layoutInDisplayCutoutMode = 1;
               return p;
             }
 
-            @Override public void onCreate() {
-              super.onCreate();
+            @Override public int onStartCommand(Intent intent, int f, int id) {
+              if (projection != null || intent == null) return START_NOT_STICKY;
               NotificationChannel ch = new NotificationChannel("a", "Прицел", NotificationManager.IMPORTANCE_LOW);
               getSystemService(NotificationManager.class).createNotificationChannel(ch);
               startForeground(1, new Notification.Builder(this, "a").setContentTitle("Прицел включён")
@@ -87,61 +101,135 @@ jobs:
               wm = (WindowManager) getSystemService(WINDOW_SERVICE);
               Point size = new Point();
               wm.getDefaultDisplay().getRealSize(size);
-              line = new Aim(this);
+              w = size.x; h = size.y;
+              projection = ((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE))
+                  .getMediaProjection(intent.getIntExtra("res", 0), (Intent) intent.getParcelableExtra("data"));
+              projection.registerCallback(new MediaProjection.Callback() {
+                @Override public void onStop() { stopSelf(); }
+              }, new Handler(Looper.getMainLooper()));
+              reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+              reader.setOnImageAvailableListener(r -> {
+                Image i = r.acquireLatestImage();
+                if (i != null) { if (last != null) last.close(); last = i; }
+              }, new Handler(Looper.getMainLooper()));
+              display = projection.createVirtualDisplay("aim", w, h, getResources().getDisplayMetrics().densityDpi,
+                  0x10, reader.getSurface(), null, null);
+
               int base = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                   | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
-              lp = params(size.x, size.y, base);
+              line = new Aim(this);
+              WindowManager.LayoutParams lp = params(w, h, base | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
               lp.alpha = 0.7f;
               wm.addView(line, lp);
-
               button = new Button(this);
-              button.setText("Играть");
-              button.setOnClickListener(v -> {
-                aiming = !aiming;
-                lp.flags = aiming ? base : base | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                wm.updateViewLayout(line, lp);
-                button.setText(aiming ? "Играть" : "Целиться");
-              });
+              button.setText("Найти");
+              button.setOnClickListener(v -> find());
               button.setOnLongClickListener(v -> { stopSelf(); return true; });
               WindowManager.LayoutParams bp = params(-2, -2, base);
-              bp.x = size.x / 3; bp.y = size.y / 14;
+              bp.x = w / 5; bp.y = h / 14;
               wm.addView(button, bp);
+              return START_NOT_STICKY;
             }
 
-            @Override public void onDestroy() { wm.removeView(line); wm.removeView(button); super.onDestroy(); }
+            ByteBuffer buf; int stride, step;
+            int[] px(int x, int y) {
+              int k = y * stride + x * step;
+              return new int[]{buf.get(k) & 255, buf.get(k + 1) & 255, buf.get(k + 2) & 255};
+            }
+            void say(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+            void find() {
+              if (last == null) { say("Нет картинки, попробуйте ещё раз"); return; }
+              Image.Plane plane = last.getPlanes()[0];
+              buf = plane.getBuffer(); stride = plane.getRowStride(); step = plane.getPixelStride();
+              int top = -1, floor = -1;
+              for (int y = h / 10; y < h * 9 / 10; y++) {
+                int m = 0, n = 0;
+                for (int x = 3; x < w; x += 9) {
+                  int[] c = px(x, y); n++;
+                  if (c[0] > 65 && c[0] < 120 && c[1] > 50 && c[1] < 100 && c[2] > 80 && c[2] < 135 && c[2] - c[1] > 18) m++;
+                }
+                if (m > n * 0.92) { if (top < 0) top = y; floor = y; }
+              }
+              float cell = w / 7f;
+              if (top < 0 || floor - top < cell * 4) { say("Не вижу поле игры"); return; }
+              int rows = (int) ((floor - top) / cell);
+              boolean[][] grid = new boolean[rows][7];
+              int blocks = 0;
+              for (int r = 0; r < rows; r++) for (int c = 0; c < 7; c++) {
+                int white = 0;
+                for (int y = (int) (top + (r + .15f) * cell); y < top + (r + .85f) * cell; y += 5)
+                  for (int x = (int) ((c + .2f) * cell); x < (c + .8f) * cell; x += 5) {
+                    int[] p = px(x, y);
+                    if (p[0] > 215 && p[1] > 215 && p[2] > 225) white++;
+                  }
+                grid[r][c] = white > 8;
+                if (grid[r][c]) blocks++;
+              }
+              if (blocks == 0) { say("Блоки не найдены"); return; }
+              long sum = 0; int count = 0;
+              for (int y = floor - 40; y < floor + 40; y += 2) for (int x = 0; x < w; x += 2) {
+                int[] p = px(x, y);
+                if (p[0] > 220 && p[1] > 190 && p[2] < 140) { sum += x; count++; }
+              }
+              float sx = count > 0 ? (float) sum / count / cell : 3.5f;
+              sx = Math.min(6.88f, Math.max(.12f, sx));
+              float height = (floor - top) / cell;
+              int best = -1; float angle = 90;
+              for (float a = 8; a <= 172; a += .5f) {
+                int score = sim(grid, sx, height, a, null);
+                if (score > best) { best = score; angle = a; }
+              }
+              ArrayList<float[]> path = new ArrayList<>();
+              sim(grid, sx, height, angle, path);
+              for (float[] p : path) { p[0] *= cell; p[1] = p[1] * cell + top; }
+              line.path = path;
+              line.invalidate();
+              say("Блоков: " + blocks);
+            }
+
+            static int sim(boolean[][] grid, float x, float height, float deg, ArrayList<float[]> path) {
+              int[][] q = new int[grid.length][7];
+              for (int r = 0; r < grid.length; r++) for (int c = 0; c < 7; c++) q[r][c] = grid[r][c] ? 3 : 0;
+              final float R = .12f, s = .04f;
+              float y = height - R;
+              float dx = (float) Math.cos(Math.toRadians(deg)), dy = (float) -Math.sin(Math.toRadians(deg));
+              int hits = 0;
+              for (int k = 0; k < 4000; k++) {
+                if (path != null && k % 4 == 0) path.add(new float[]{x, y});
+                for (int ax = 0; ax < 2; ax++) {
+                  float nx = ax == 1 ? x : x + dx * s, ny = ax == 1 ? y + dy * s : y;
+                  boolean bounce = ax == 1 ? ny < R : (nx < R || nx > 7 - R);
+                  search:
+                  for (int r = (int) Math.floor(ny - R); r <= (int) Math.floor(ny + R); r++)
+                    for (int c = (int) Math.floor(nx - R); c <= (int) Math.floor(nx + R); c++)
+                      if (r >= 0 && r < q.length && c >= 0 && c < 7 && q[r][c] > 0
+                          && nx + R > c + .08f && nx - R < c + .92f && ny + R > r + .08f && ny - R < r + .92f) {
+                        q[r][c]--; hits++; bounce = true; break search;
+                      }
+                  if (bounce) { if (ax == 1) dy = -dy; else dx = -dx; } else { x = nx; y = ny; }
+                }
+                if (y > height - R && dy > 0) break;
+              }
+              return hits;
+            }
+
+            @Override public void onDestroy() {
+              if (line != null) wm.removeView(line);
+              if (button != null) wm.removeView(button);
+              if (display != null) display.release();
+              if (projection != null) projection.stop();
+              super.onDestroy();
+            }
 
             static class Aim extends View {
               final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-              float sx = -1, tx, ty;
-              boolean moving;
-              Aim(Context c) { super(c); }
-
-              @Override public boolean onTouchEvent(MotionEvent e) {
-                float floor = getHeight() * 1876f / 2460f;
-                if (e.getAction() == MotionEvent.ACTION_DOWN) moving = e.getY() > floor - 60;
-                if (moving) sx = e.getX(); else { tx = e.getX(); ty = e.getY(); }
-                invalidate();
-                return true;
-              }
-
+              ArrayList<float[]> path;
+              Aim(Context c) { super(c); p.setColor(Color.CYAN); }
               @Override protected void onDraw(Canvas c) {
-                float w = getWidth(), top = getHeight() * 490f / 2460f, floor = getHeight() * 1876f / 2460f;
-                float r = w * 0.017f;
-                if (sx < 0) { sx = w / 2; tx = w / 3; ty = getHeight() / 2f; }
-                p.setColor(Color.YELLOW);
-                c.drawCircle(sx, floor, r * 1.5f, p);
-                float x = sx, y = floor, dx = tx - sx, dy = ty - floor;
-                float len = (float) Math.hypot(dx, dy);
-                if (len < 1 || dy > -10) return;
-                dx /= len; dy /= len;
-                p.setColor(Color.CYAN);
-                for (int i = 0; i < 1500; i++) {
-                  x += dx * 6; y += dy * 6;
-                  if (x < r || x > w - r) dx = -dx;
-                  if (y < top + r) dy = -dy;
-                  if (y > floor) break;
-                  if (i % 5 == 0) c.drawCircle(x, y, 6, p);
-                }
+                if (path == null) return;
+                int n = Math.min(path.size(), 350);
+                for (int i = 0; i < n; i++) c.drawCircle(path.get(i)[0], path.get(i)[1], i < 60 ? 9 : 5, p);
               }
             }
           }
