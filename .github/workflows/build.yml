@@ -21,7 +21,7 @@ jobs:
           android {
             namespace 'aim.helper'
             compileSdk 34
-            defaultConfig { applicationId 'aim.helper'; minSdk 29; targetSdk 33; versionCode 2; versionName '1.0' }
+            defaultConfig { applicationId 'aim.helper'; minSdk 29; targetSdk 33; versionCode 3; versionName '1.0' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -42,25 +42,42 @@ jobs:
           cat > app/src/main/java/aim/helper/Main.java <<'EOF'
           package aim.helper;
           import android.app.Activity;
-          import android.content.Intent;
+          import android.content.*;
           import android.media.projection.MediaProjectionManager;
           import android.net.Uri;
           import android.os.Bundle;
           import android.provider.Settings;
+          import android.widget.*;
           public class Main extends Activity {
-            boolean asked;
-            @Override protected void onCreate(Bundle b) { super.onCreate(b); }
-            @Override protected void onResume() {
-              super.onResume();
-              if (!Settings.canDrawOverlays(this)) {
-                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
-              } else if (!asked) {
-                asked = true;
-                startActivityForResult(((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE)).createScreenCaptureIntent(), 1);
-              }
+            LinearLayout box;
+            <T extends TextView> T add(T t, String s) { t.setText(s); t.setTextSize(17); t.setPadding(16, 24, 16, 24); box.addView(t); return t; }
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              SharedPreferences prefs = getSharedPreferences("p", 0);
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 48, 48, 48);
+              add(new TextView(this), "ПРИЦЕЛ ДЛЯ BOSS BREAKER\n\n1. Нажмите «Запустить»\n2. В игре нажмите «Найти»\n3. Стреляйте вдоль линии");
+              CheckBox check = add(new CheckBox(this), "Показывать распознанные числа");
+              check.setChecked(prefs.getBoolean("boxes", true));
+              add(new TextView(this), "Яркость линии");
+              SeekBar bar = new SeekBar(this);
+              bar.setMax(60);
+              bar.setProgress(prefs.getInt("alpha", 70) - 20);
+              box.addView(bar);
+              add(new Button(this), "Запустить").setOnClickListener(v -> {
+                prefs.edit().putBoolean("boxes", check.isChecked()).putInt("alpha", bar.getProgress() + 20).apply();
+                if (!Settings.canDrawOverlays(this))
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                else startActivityForResult(((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE)).createScreenCaptureIntent(), 1);
+              });
+              add(new Button(this), "Выключить").setOnClickListener(v -> stopService(new Intent(this, Overlay.class)));
+              setContentView(box);
             }
             @Override protected void onActivityResult(int req, int res, Intent data) {
-              if (res == RESULT_OK) startForegroundService(new Intent(this, Overlay.class).putExtra("res", res).putExtra("data", data));
+              if (res != RESULT_OK) return;
+              stopService(new Intent(this, Overlay.class));
+              startForegroundService(new Intent(this, Overlay.class).putExtra("res", res).putExtra("data", data));
               finish();
             }
           }
@@ -119,11 +136,11 @@ jobs:
                   | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
               line = new Aim(this);
               WindowManager.LayoutParams lp = params(w, h, base | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
-              lp.alpha = 0.7f;
+              lp.alpha = getSharedPreferences("p", 0).getInt("alpha", 70) / 100f;
               wm.addView(line, lp);
               button = new Button(this);
               button.setText("Найти");
-              button.setOnClickListener(v -> find());
+              button.setOnClickListener(v -> { line.path = null; line.invalidate(); button.postDelayed(this::find, 300); });
               button.setOnLongClickListener(v -> { stopSelf(); return true; });
               WindowManager.LayoutParams bp = params(-2, -2, base);
               bp.x = w / 5; bp.y = h / 14;
@@ -154,64 +171,100 @@ jobs:
               float cell = w / 7f;
               if (top < 0 || floor - top < cell * 4) { say("Не вижу поле игры"); return; }
               int rows = (int) ((floor - top) / cell);
-              boolean[][] grid = new boolean[rows][7];
+              int[][] grid = new int[rows][7];
               int blocks = 0;
               for (int r = 0; r < rows; r++) for (int c = 0; c < 7; c++) {
-                int white = 0;
-                for (int y = (int) (top + (r + .15f) * cell); y < top + (r + .85f) * cell; y += 5)
-                  for (int x = (int) ((c + .2f) * cell); x < (c + .8f) * cell; x += 5) {
-                    int[] p = px(x, y);
-                    if (p[0] > 215 && p[1] > 215 && p[2] > 225) white++;
-                  }
-                grid[r][c] = white > 8;
-                if (grid[r][c]) blocks++;
+                grid[r][c] = number((int) ((c + .08f) * cell), (int) (top + (r + .08f) * cell), (int) ((c + .92f) * cell), (int) (top + (r + .92f) * cell));
+                if (grid[r][c] > 0) blocks++;
               }
               if (blocks == 0) { say("Блоки не найдены"); return; }
-              long sum = 0; int count = 0;
+              int min = w, max = 0;
               for (int y = floor - 40; y < floor + 40; y += 2) for (int x = 0; x < w; x += 2) {
                 int[] p = px(x, y);
-                if (p[0] > 220 && p[1] > 190 && p[2] < 140) { sum += x; count++; }
+                if (p[0] > 220 && p[1] > 190 && p[2] < 140) { min = Math.min(min, x); max = Math.max(max, x); }
               }
-              float sx = count > 0 ? (float) sum / count / cell : 3.5f;
-              sx = Math.min(6.88f, Math.max(.12f, sx));
+              float sx = max > 0 ? (min + max) / 2f / cell : 3.5f;
+              float R = max > 0 ? Math.max(.08f, Math.min(.18f, (max - min + 2) / 2f / cell)) : .14f;
+              sx = Math.max(R, Math.min(7 - R, sx));
+              int balls = Math.max(1, Math.min(40, number(0, floor - 60, w - 1, floor + 30)));
               float height = (floor - top) / cell;
               int best = -1; float angle = 90;
-              for (float a = 8; a <= 172; a += .5f) {
-                int score = sim(grid, sx, height, a, null);
+              for (int a = 8; a <= 172; a++) {
+                int score = sim(grid, sx, height, a, balls, R, null);
                 if (score > best) { best = score; angle = a; }
               }
               ArrayList<float[]> path = new ArrayList<>();
-              sim(grid, sx, height, angle, path);
+              sim(grid, sx, height, angle, 1, R, path);
               for (float[] p : path) { p[0] *= cell; p[1] = p[1] * cell + top; }
-              line.path = path;
+              line.path = path; line.cell = cell; line.top = top;
+              line.grid = getSharedPreferences("p", 0).getBoolean("boxes", true) ? grid : null;
               line.invalidate();
-              say("Блоков: " + blocks);
+              say("Блоков: " + blocks + ", шариков: " + balls);
             }
 
-            static int sim(boolean[][] grid, float x, float height, float deg, ArrayList<float[]> path) {
-              int[][] q = new int[grid.length][7];
-              for (int r = 0; r < grid.length; r++) for (int c = 0; c < 7; c++) q[r][c] = grid[r][c] ? 3 : 0;
-              final float R = .12f, s = .04f;
-              float y = height - R;
-              float dx = (float) Math.cos(Math.toRadians(deg)), dy = (float) -Math.sin(Math.toRadians(deg));
-              int hits = 0;
-              for (int k = 0; k < 4000; k++) {
-                if (path != null && k % 4 == 0) path.add(new float[]{x, y});
-                for (int ax = 0; ax < 2; ax++) {
-                  float nx = ax == 1 ? x : x + dx * s, ny = ax == 1 ? y + dy * s : y;
-                  boolean bounce = ax == 1 ? ny < R : (nx < R || nx > 7 - R);
-                  search:
-                  for (int r = (int) Math.floor(ny - R); r <= (int) Math.floor(ny + R); r++)
-                    for (int c = (int) Math.floor(nx - R); c <= (int) Math.floor(nx + R); c++)
-                      if (r >= 0 && r < q.length && c >= 0 && c < 7 && q[r][c] > 0
-                          && nx + R > c + .08f && nx - R < c + .92f && ny + R > r + .08f && ny - R < r + .92f) {
-                        q[r][c]--; hits++; bounce = true; break search;
-                      }
-                  if (bounce) { if (ax == 1) dy = -dy; else dx = -dx; } else { x = nx; y = ny; }
+            static final String[] FONT = {
+              "01110 10001 10011 10101 11001 10001 01110", "010 110 010 010 010 010 111",
+              "01110 10001 00001 00010 00100 01000 11111", "11110 00001 00001 01110 00001 00001 11110",
+              "00010 00110 01010 10010 11111 00010 00010", "11111 10000 11110 00001 00001 10001 01110",
+              "00110 01000 10000 11110 10001 10001 01110", "11111 00001 00010 00100 01000 01000 01000",
+              "01110 10001 10001 01110 10001 10001 01110", "01110 10001 10001 01111 00001 00010 01100"};
+            boolean white(int x, int y) { int[] p = px(Math.min(x, w - 1), y); return p[0] > 215 && p[1] > 215 && p[2] > 225; }
+            int number(int x0, int y0, int x1, int y1) {
+              int minY = y1, maxY = -1;
+              for (int y = y0; y < y1; y += 2) for (int x = x0; x < x1; x += 2)
+                if (white(x, y)) { minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
+              if (maxY - minY < 14) return 0;
+              float dot = (maxY - minY + 2) / 7f;
+              int value = 0, start = -1;
+              for (int x = x0; x <= x1; x += 2) {
+                boolean any = false;
+                for (int y = minY; x < x1 && y <= maxY; y += 2) if (white(x, y)) { any = true; break; }
+                if (any && start < 0) start = x;
+                if (!any && start >= 0) {
+                  int cols = Math.max(1, Math.round((x - start) / dot));
+                  int digit = 1, miss = 99;
+                  for (int d = 0; d < 10; d++) {
+                    String f = FONT[d].replace(" ", "");
+                    if (f.length() != cols * 7) continue;
+                    int m = 0;
+                    for (int i = 0; i < f.length(); i++)
+                      if (white((int) (start + (i % cols + .5f) * dot), (int) (minY + (i / cols + .5f) * dot)) != (f.charAt(i) == '1')) m++;
+                    if (m < miss) { miss = m; digit = d; }
+                  }
+                  value = Math.min(999, value * 10 + digit);
+                  start = -1;
                 }
-                if (y > height - R && dy > 0) break;
               }
-              return hits;
+              return value;
+            }
+
+            static int sim(int[][] grid, float sx, float height, float deg, int balls, float R, ArrayList<float[]> path) {
+              int[][] q = new int[grid.length][];
+              for (int r = 0; r < q.length; r++) q[r] = grid[r].clone();
+              final float s = .04f;
+              int hits = 0, broke = 0;
+              for (int n = 0; n < balls; n++) {
+                float x = sx, y = height - R;
+                float dx = (float) Math.cos(Math.toRadians(deg)), dy = (float) -Math.sin(Math.toRadians(deg));
+                for (int k = 0; k < 4000; k++) {
+                  if (path != null && k % 4 == 0) path.add(new float[]{x, y});
+                  for (int ax = 0; ax < 2; ax++) {
+                    float nx = ax == 1 ? x : x + dx * s, ny = ax == 1 ? y + dy * s : y;
+                    boolean bounce = ax == 1 ? ny < R : (nx < R || nx > 7 - R);
+                    search:
+                    for (int r = (int) Math.floor(ny - R); r <= (int) Math.floor(ny + R); r++)
+                      for (int c = (int) Math.floor(nx - R); c <= (int) Math.floor(nx + R); c++)
+                        if (r >= 0 && r < q.length && c >= 0 && c < 7 && q[r][c] > 0
+                            && nx + R > c + .09f && nx - R < c + .91f && ny + R > r + .09f && ny - R < r + .91f) {
+                          if (--q[r][c] == 0) broke++;
+                          hits++; bounce = true; break search;
+                        }
+                    if (bounce) { if (ax == 1) dy = -dy; else dx = -dx; } else { x = nx; y = ny; }
+                  }
+                  if (y > height - R && dy > 0) break;
+                }
+              }
+              return broke * 1000 + hits;
             }
 
             @Override public void onDestroy() {
@@ -224,12 +277,15 @@ jobs:
 
             static class Aim extends View {
               final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-              ArrayList<float[]> path;
-              Aim(Context c) { super(c); p.setColor(Color.CYAN); }
+              ArrayList<float[]> path; int[][] grid; float cell, top;
+              Aim(Context c) { super(c); p.setTextSize(36); }
               @Override protected void onDraw(Canvas c) {
                 if (path == null) return;
-                int n = Math.min(path.size(), 350);
-                for (int i = 0; i < n; i++) c.drawCircle(path.get(i)[0], path.get(i)[1], i < 60 ? 9 : 5, p);
+                p.setColor(Color.GREEN);
+                if (grid != null) for (int r = 0; r < grid.length; r++) for (int k = 0; k < 7; k++)
+                  if (grid[r][k] > 0) c.drawText("" + grid[r][k], k * cell + 18, top + r * cell + 44, p);
+                p.setColor(Color.CYAN);
+                for (int i = 0; i < Math.min(path.size(), 350); i++) c.drawCircle(path.get(i)[0], path.get(i)[1], i < 60 ? 9 : 5, p);
               }
             }
           }
